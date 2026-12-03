@@ -28,6 +28,20 @@ public sealed class OAuthAuthorizationRequestFactoryTests
         Assert.Equal("http://localhost:8400/oauth/callback", redirectUri);
     }
 
+    [Fact]
+    public void CreateAwork_LinkKeepsScopesEscaped()
+    {
+        var request = OAuthAuthorizationRequestFactory.CreateAwork(
+            "client-id",
+            "http://localhost:8400/oauth/callback",
+            "full_access offline_access",
+            new Uri("https://example.com/authorize"));
+
+        Assert.DoesNotContain(' ', request.Link);
+        Assert.Contains("scope=full_access%20offline_access", request.Link);
+        Assert.Equal("full_access offline_access", GetQueryValue(new Uri(request.Link), "scope"));
+    }
+
     private static string GetQueryValue(Uri url, string key)
     {
         var query = url.Query.TrimStart('?');
