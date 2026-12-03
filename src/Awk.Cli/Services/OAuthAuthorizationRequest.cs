@@ -2,7 +2,14 @@ using System.Text;
 
 namespace Awk.Services;
 
-internal sealed record OAuthAuthorizationRequest(Uri Url, string State, string CodeVerifier);
+internal sealed record OAuthAuthorizationRequest(Uri Url, string State, string CodeVerifier)
+{
+    /// <summary>
+    /// The URL to print or open, with its query still escaped. <see cref="Uri.ToString"/> unescapes it, so the spaces
+    /// between scopes would break the link in terminals.
+    /// </summary>
+    internal string Link => Url.AbsoluteUri;
+}
 
 internal static class OAuthAuthorizationRequestFactory
 {

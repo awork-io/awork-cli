@@ -112,13 +112,13 @@ internal sealed class AuthLoginCommand : CommandBase<AuthLoginSettings>
                 scopes,
                 AworkOAuthDefaults.AuthorizationEndpoint);
 
-            if (!settings.NoOpen && TryOpenBrowser(authRequest.Url))
+            if (!settings.NoOpen && TryOpenBrowser(authRequest.Link))
             {
                 Console.Error.WriteLine("auth: opened browser for login.");
             }
             else
             {
-                Console.Error.WriteLine($"auth: open this URL to continue: {authRequest.Url}");
+                Console.Error.WriteLine($"auth: open this URL to continue: {authRequest.Link}");
             }
 
             await using var server = new OAuthRedirectServer(redirectUriParsed);
@@ -162,13 +162,13 @@ internal sealed class AuthLoginCommand : CommandBase<AuthLoginSettings>
         return string.IsNullOrWhiteSpace(token) ? null : token.Trim();
     }
 
-    private static bool TryOpenBrowser(Uri url)
+    private static bool TryOpenBrowser(string url)
     {
         try
         {
             var info = new ProcessStartInfo
             {
-                FileName = url.ToString(),
+                FileName = url,
                 UseShellExecute = true
             };
             Process.Start(info);
