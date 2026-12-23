@@ -657,9 +657,10 @@ public sealed class SwaggerClientGenerator : ISourceGenerator
 
                 var reserved = new HashSet<string>(pathParams.Concat(queryParams).Select(p => p.PropertyName), StringComparer.OrdinalIgnoreCase);
                 reserved.UnionWith(BaseSettingsPropertyNames);
+                if (op.IsBinaryResponse) reserved.Add("File");
                 if (op.BodyProperties is not null)
                 {
-                    foreach (var bodyProp in op.BodyProperties.Where(p => p.Kind is BodyPropertyKind.Scalar or BodyPropertyKind.Array))
+                    foreach (var bodyProp in op.BodyProperties.Where(p => p.Kind is BodyPropertyKind.Scalar or BodyPropertyKind.Array or BodyPropertyKind.BinaryFile))
                     {
                         var propertyName = bodyProp.PropertyName;
                         var optionName = bodyProp.OptionName;
@@ -670,7 +671,8 @@ public sealed class SwaggerClientGenerator : ISourceGenerator
                         }
 
                         var type = bodyProp.Kind == BodyPropertyKind.Array ? "string[]?" : "string?";
-                        sb.AppendLine($"        [CommandOption(\"--{optionName} <VALUE>\")]");
+                        var valueLabel = bodyProp.Kind == BodyPropertyKind.BinaryFile ? "<PATH>" : "<VALUE>";
+                        sb.AppendLine($"        [CommandOption(\"--{optionName} {valueLabel}\")]");
                         sb.AppendLine($"        public {type} {propertyName} {{ get; init; }}");
                         sb.AppendLine();
                     }
@@ -720,12 +722,18 @@ public sealed class SwaggerClientGenerator : ISourceGenerator
             {
                 sb.AppendLine("            var setPairs = new List<string>();");
                 sb.AppendLine("            var setJsonPairs = new List<string>();");
+                var hasBinaryFileProps = op.BodyProperties?.Any(p => p.Kind == BodyPropertyKind.BinaryFile) == true;
+                if (hasBinaryFileProps)
+                {
+                    sb.AppendLine("            var multipartFiles = new List<Awk.Models.MultipartFilePart>();");
+                }
 
                 var reserved = new HashSet<string>(pathParams.Concat(queryParams).Select(p => p.PropertyName), StringComparer.OrdinalIgnoreCase);
                 reserved.UnionWith(BaseSettingsPropertyNames);
+                if (op.IsBinaryResponse) reserved.Add("File");
                 if (op.BodyProperties is not null)
                 {
-                    foreach (var bodyProp in op.BodyProperties.Where(p => p.Kind is BodyPropertyKind.Scalar or BodyPropertyKind.Array))
+                    foreach (var bodyProp in op.BodyProperties.Where(p => p.Kind is BodyPropertyKind.Scalar or BodyPropertyKind.Array or BodyPropertyKind.BinaryFile))
                     {
                         var propertyName = bodyProp.PropertyName;
                         var optionName = bodyProp.OptionName;
@@ -735,7 +743,11 @@ public sealed class SwaggerClientGenerator : ISourceGenerator
                             optionName = "body-" + optionName;
                         }
 
-                        if (bodyProp.Kind == BodyPropertyKind.Array)
+                        if (bodyProp.Kind == BodyPropertyKind.BinaryFile)
+                        {
+                            sb.AppendLine($"            if (!string.IsNullOrWhiteSpace(settings.{propertyName})) multipartFiles.Add(CommandHelpers.BuildMultipartFilePart(\"{bodyProp.Name}\", settings.{propertyName}));");
+                        }
+                        else if (bodyProp.Kind == BodyPropertyKind.Array)
                         {
                             sb.AppendLine($"            if (settings.{propertyName} is {{ Length: > 0 }}) setJsonPairs.Add(\"{bodyProp.Name}=\" + System.Text.Json.JsonSerializer.Serialize(settings.{propertyName}));");
                         }
@@ -793,6 +805,14 @@ public sealed class SwaggerClientGenerator : ISourceGenerator
                 else
                 {
                     sb.AppendLine("            var body = CommandHelpers.BuildBody(settings.Body, mergedSet, mergedSetJson);");
+                }
+
+                if (hasBinaryFileProps)
+                {
+                    sb.AppendLine("            if (multipartFiles.Count > 0)");
+                    sb.AppendLine("            {");
+                    sb.AppendLine("                body = new Awk.Models.MultipartBody(body, multipartFiles);");
+                    sb.AppendLine("            }");
                 }
 
                 if (op.BodyRequired)
@@ -964,7 +984,7 @@ public sealed class SwaggerClientGenerator : ISourceGenerator
                 var parameters = CollectParameters(pathItem, op, parameterMap);
                 EnsurePathParameters(path, parameters);
                 var (hasBody, bodyRequired, contentType) = GetRequestBody(op);
-                var bodyProperties = GetBodyPropertyInfos(op, schemaMap);
+                var bodyProperties = GetBodyPropertyInfos(op, schemaMap, contentType);
                 var isBinaryResponse = HasBinaryResponse(op, schemaMap);
 
                 var methodName = SanitizeIdentifier(opId!);
@@ -1535,6 +1555,7 @@ public sealed class SwaggerClientGenerator : ISourceGenerator
         Scalar,
         Array,
         Object,
+        BinaryFile,
         Unknown
     }
 
@@ -1758,21 +1779,22 @@ public sealed class SwaggerClientGenerator : ISourceGenerator
             string.Equals(formatProp.GetString(), "binary", StringComparison.OrdinalIgnoreCase);
     }
 
-    private static List<BodyPropertyInfo>? GetBodyPropertyInfos(JsonElement op, Dictionary<string, JsonElement> schemaMap)
+    private static List<BodyPropertyInfo>? GetBodyPropertyInfos(JsonElement op, Dictionary<string, JsonElement> schemaMap, string? contentType)
     {
         if (!op.TryGetProperty("requestBody", out var body)) return null;
         if (!body.TryGetProperty("content", out var content) || content.ValueKind != JsonValueKind.Object) return null;
 
+        var isMultipart = string.Equals(contentType, "multipart/form-data", StringComparison.OrdinalIgnoreCase);
         foreach (var item in content.EnumerateObject())
         {
             if (!item.Value.TryGetProperty("schema", out var schema)) continue;
-            return ResolveBodyProperties(schema, schemaMap);
+            return ResolveBodyProperties(schema, schemaMap, isMultipart);
         }
 
         return null;
     }
 
-    private static List<BodyPropertyInfo>? ResolveBodyProperties(JsonElement schema, Dictionary<string, JsonElement> schemaMap)
+    private static List<BodyPropertyInfo>? ResolveBodyProperties(JsonElement schema, Dictionary<string, JsonElement> schemaMap, bool isMultipart)
     {
         if (schema.ValueKind == JsonValueKind.Null) return null;
 
@@ -1781,7 +1803,7 @@ public sealed class SwaggerClientGenerator : ISourceGenerator
             var name = ExtractRefName(refProp.GetString() ?? string.Empty);
             if (!string.IsNullOrWhiteSpace(name) && schemaMap.TryGetValue(name, out var refSchema))
             {
-                return ResolveBodyProperties(refSchema, schemaMap);
+                return ResolveBodyProperties(refSchema, schemaMap, isMultipart);
             }
         }
 
@@ -1790,7 +1812,7 @@ public sealed class SwaggerClientGenerator : ISourceGenerator
             var merged = new Dictionary<string, BodyPropertyInfo>(StringComparer.OrdinalIgnoreCase);
             foreach (var part in allOf.EnumerateArray())
             {
-                var partProps = ResolveBodyProperties(part, schemaMap);
+                var partProps = ResolveBodyProperties(part, schemaMap, isMultipart);
                 if (partProps is null) continue;
                 foreach (var p in partProps) merged[p.Name] = p;
             }
@@ -1821,7 +1843,9 @@ public sealed class SwaggerClientGenerator : ISourceGenerator
         foreach (var prop in props.EnumerateObject())
         {
             var propName = prop.Name;
-            var kind = ResolveBodyPropertyKind(prop.Value, schemaMap);
+            var kind = isMultipart && IsBinaryFileProperty(propName, prop.Value, schemaMap)
+                ? BodyPropertyKind.BinaryFile
+                : ResolveBodyPropertyKind(prop.Value, schemaMap);
             result.Add(new BodyPropertyInfo(
                 propName,
                 SanitizeIdentifier(ToPascalCase(propName)),
@@ -1830,6 +1854,34 @@ public sealed class SwaggerClientGenerator : ISourceGenerator
                 required.Contains(propName)));
         }
         return result.Count > 0 ? result : null;
+    }
+
+    private static bool IsBinaryFileProperty(string propName, JsonElement schema, Dictionary<string, JsonElement> schemaMap)
+    {
+        if (!string.Equals(propName, "file", StringComparison.OrdinalIgnoreCase)) return false;
+        if (schema.ValueKind == JsonValueKind.Null) return false;
+
+        if (schema.TryGetProperty("$ref", out var refProp))
+        {
+            var name = ExtractRefName(refProp.GetString() ?? string.Empty);
+            if (!string.IsNullOrWhiteSpace(name) && schemaMap.TryGetValue(name, out var refSchema))
+            {
+                return IsBinaryFileProperty(propName, refSchema, schemaMap);
+            }
+        }
+
+        if (schema.TryGetProperty("allOf", out var allOf) && allOf.ValueKind == JsonValueKind.Array)
+        {
+            foreach (var part in allOf.EnumerateArray())
+            {
+                if (IsBinaryFileProperty(propName, part, schemaMap)) return true;
+            }
+        }
+
+        return schema.TryGetProperty("type", out var typeProp) &&
+               string.Equals(typeProp.GetString(), "string", StringComparison.OrdinalIgnoreCase) &&
+               schema.TryGetProperty("format", out var formatProp) &&
+               string.Equals(formatProp.GetString(), "binary", StringComparison.OrdinalIgnoreCase);
     }
 
     private static BodyPropertyKind ResolveBodyPropertyKind(JsonElement schema, Dictionary<string, JsonElement> schemaMap)

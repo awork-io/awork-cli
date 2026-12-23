@@ -104,6 +104,56 @@ internal static class CommandHelpers
         return list.Count == 0 ? null : list;
     }
 
+    internal static MultipartFilePart BuildMultipartFilePart(string fieldName, string rawPath)
+    {
+        var path = rawPath.Trim();
+        if (path.StartsWith('@'))
+        {
+            path = path[1..].Trim();
+        }
+
+        if (string.IsNullOrWhiteSpace(path) || !File.Exists(path))
+        {
+            throw new FileNotFoundException("Upload file not found.", path);
+        }
+
+        var fileName = Path.GetFileName(path);
+        if (string.IsNullOrWhiteSpace(fileName))
+        {
+            fileName = $"{fieldName}.bin";
+        }
+
+        var contentType = GetMimeType(Path.GetExtension(fileName));
+        var bytes = File.ReadAllBytes(path);
+        return new MultipartFilePart(fieldName, fileName, contentType, bytes);
+    }
+
+    private static string GetMimeType(string? extension) =>
+        extension?.ToLowerInvariant() switch
+        {
+            ".png" => "image/png",
+            ".jpg" or ".jpeg" => "image/jpeg",
+            ".gif" => "image/gif",
+            ".webp" => "image/webp",
+            ".svg" => "image/svg+xml",
+            ".pdf" => "application/pdf",
+            ".txt" => "text/plain",
+            ".md" => "text/markdown",
+            ".html" or ".htm" => "text/html",
+            ".json" => "application/json",
+            ".csv" => "text/csv",
+            ".xml" => "application/xml",
+            ".zip" => "application/zip",
+            ".mp4" => "video/mp4",
+            ".mov" => "video/quicktime",
+            ".mp3" => "audio/mpeg",
+            ".wav" => "audio/wav",
+            ".docx" => "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            ".xlsx" => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            ".pptx" => "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+            _ => "application/octet-stream"
+        };
+
     private static Task<ResponseEnvelope<object?>> GetByIdOrKeyEndpoint(
         string idOrKey,
         Func<string, Dictionary<string, object?>?, CancellationToken, Task<ResponseEnvelope<object?>>> getById,

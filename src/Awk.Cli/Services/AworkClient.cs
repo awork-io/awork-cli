@@ -127,6 +127,14 @@ public sealed partial class AworkClient
             };
         }
 
+        if (body is MultipartBody multipartBody)
+        {
+            byte[]? fieldBytes = multipartBody.Fields is not null
+                ? Encoding.UTF8.GetBytes(JsonSerializer.Serialize(multipartBody.Fields, _jsonOptions))
+                : null;
+            return () => BuildMultipart(fieldBytes, multipartBody.Files);
+        }
+
         var json = JsonSerializer.Serialize(body, _jsonOptions);
 
         if (string.Equals(contentType, "multipart/form-data", StringComparison.OrdinalIgnoreCase))
@@ -342,39 +350,61 @@ public sealed partial class AworkClient
         return null;
     }
 
-    private static HttpContent JsonToMultipart(byte[] jsonBytes)
-    {
-        using var doc = JsonDocument.Parse(jsonBytes);
-        var root = doc.RootElement;
-        var form = new MultipartFormDataContent();
+    private static HttpContent JsonToMultipart(byte[] jsonBytes) =>
+        BuildMultipart(jsonBytes, Array.Empty<MultipartFilePart>());
 
-        if (root.ValueKind == JsonValueKind.Object)
+    private static HttpContent BuildMultipart(byte[]? jsonBytes, IReadOnlyList<MultipartFilePart> files)
+    {
+        var form = new MultipartFormDataContent();
+        var fileFieldNames = files.Count > 0
+            ? new HashSet<string>(files.Select(f => f.FieldName), StringComparer.OrdinalIgnoreCase)
+            : null;
+
+        if (jsonBytes is not null)
         {
-            foreach (var property in root.EnumerateObject())
+            using var doc = JsonDocument.Parse(jsonBytes);
+            var root = doc.RootElement;
+
+            if (root.ValueKind == JsonValueKind.Object)
             {
-                if (IsMultipartBinaryField(property.Name))
+                foreach (var property in root.EnumerateObject())
                 {
-                    var binaryValue = property.Value.ValueKind switch
+                    if (fileFieldNames is not null && fileFieldNames.Contains(property.Name))
+                    {
+                        continue;
+                    }
+
+                    if (IsMultipartBinaryField(property.Name))
+                    {
+                        var binaryValue = property.Value.ValueKind switch
+                        {
+                            JsonValueKind.String => property.Value.GetString() ?? string.Empty,
+                            JsonValueKind.Null => string.Empty,
+                            _ => property.Value.GetRawText()
+                        };
+
+                        var binaryContent = new ByteArrayContent(Encoding.UTF8.GetBytes(binaryValue));
+                        binaryContent.Headers.ContentType = new MediaTypeHeaderValue("application/octet-stream");
+                        form.Add(binaryContent, property.Name, $"{property.Name}.txt");
+                        continue;
+                    }
+
+                    var value = property.Value.ValueKind switch
                     {
                         JsonValueKind.String => property.Value.GetString() ?? string.Empty,
                         JsonValueKind.Null => string.Empty,
                         _ => property.Value.GetRawText()
                     };
-
-                    var binaryContent = new ByteArrayContent(Encoding.UTF8.GetBytes(binaryValue));
-                    binaryContent.Headers.ContentType = new MediaTypeHeaderValue("application/octet-stream");
-                    form.Add(binaryContent, property.Name, $"{property.Name}.txt");
-                    continue;
+                    form.Add(new StringContent(value, Encoding.UTF8), property.Name);
                 }
-
-                var value = property.Value.ValueKind switch
-                {
-                    JsonValueKind.String => property.Value.GetString() ?? string.Empty,
-                    JsonValueKind.Null => string.Empty,
-                    _ => property.Value.GetRawText()
-                };
-                form.Add(new StringContent(value, Encoding.UTF8), property.Name);
             }
+        }
+
+        foreach (var file in files)
+        {
+            var fileContent = new ByteArrayContent(file.Bytes);
+            fileContent.Headers.ContentType = new MediaTypeHeaderValue(file.ContentType);
+            form.Add(fileContent, file.FieldName, file.FileName);
         }
 
         return form;
