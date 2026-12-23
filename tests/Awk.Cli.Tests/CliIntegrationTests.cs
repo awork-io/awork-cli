@@ -1082,6 +1082,150 @@ public sealed class CliIntegrationTests
             output.RootElement.GetProperty("response").GetProperty("error").GetString());
     }
 
+    [Fact]
+    public async Task DocumentFilesCreate_UploadsRawBinaryPngWithFilenameAndMimeType()
+    {
+        using var server = new TestServer(async ctx =>
+        {
+            ctx.Response.StatusCode = 200;
+            await HttpListenerExtensions.RespondJsonAsync(ctx.Response, "{\"id\":\"file-1\",\"name\":\"shot.png\"}");
+        });
+
+        var pngBytes = new byte[] { 0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0xFF, 0xFE, 0x80, 0x01, 0x02, 0x03 };
+        var tempDir = Path.Combine(Path.GetTempPath(), $"awork-cli-test-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempDir);
+        var filePath = Path.Combine(tempDir, "shot.png");
+
+        try
+        {
+            await File.WriteAllBytesAsync(filePath, pngBytes);
+
+            var result = await RunCliAsync(
+                server.BaseUri,
+                "documents",
+                "files",
+                "create-files",
+                "doc-1",
+                "--file",
+                filePath);
+
+            Assert.Equal(0, result.ExitCode);
+            var request = server.Requests.Single();
+            Assert.Equal("POST", request.Method);
+            Assert.Equal("/documents/doc-1/files", request.Path);
+            Assert.StartsWith("multipart/form-data", request.Headers["Content-Type"], StringComparison.OrdinalIgnoreCase);
+
+            var rawBytes = Assert.IsType<byte[]>(request.RawBodyBytes);
+            var headerText = Encoding.Latin1.GetString(rawBytes);
+            Assert.Contains("name=file", headerText, StringComparison.OrdinalIgnoreCase);
+            Assert.Contains("filename=shot.png", headerText, StringComparison.OrdinalIgnoreCase);
+            Assert.Contains("Content-Type: image/png", headerText, StringComparison.OrdinalIgnoreCase);
+            Assert.True(ContainsSubsequence(rawBytes, pngBytes), "Expected exact raw PNG bytes in multipart body.");
+        }
+        finally
+        {
+            if (Directory.Exists(tempDir)) Directory.Delete(tempDir, recursive: true);
+        }
+    }
+
+    [Fact]
+    public async Task DocumentFilesCreate_WithAtPrefixAndRateLimitRetry_RetriesWithIntactBytes()
+    {
+        var attempts = 0;
+        using var server = new TestServer(async ctx =>
+        {
+            var current = Interlocked.Increment(ref attempts);
+            if (current == 1)
+            {
+                ctx.Response.StatusCode = 429;
+                ctx.Response.AddHeader("Retry-After", "0");
+                await HttpListenerExtensions.RespondJsonAsync(ctx.Response, "{\"error\":\"rate_limit\"}");
+                return;
+            }
+
+            ctx.Response.StatusCode = 200;
+            await HttpListenerExtensions.RespondJsonAsync(ctx.Response, "{\"id\":\"file-2\",\"name\":\"retry.png\"}");
+        });
+
+        var pngBytes = new byte[] { 0x89, 0x50, 0x4E, 0x47, 0xFF, 0xD8, 0xFF, 0x00, 0xFE, 0x81 };
+        var tempDir = Path.Combine(Path.GetTempPath(), $"awork-cli-test-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempDir);
+        var filePath = Path.Combine(tempDir, "retry.png");
+
+        try
+        {
+            await File.WriteAllBytesAsync(filePath, pngBytes);
+
+            var result = await RunCliAsync(
+                server.BaseUri,
+                "documents",
+                "files",
+                "create-files",
+                "doc-2",
+                "--file",
+                "@" + filePath);
+
+            Assert.Equal(0, result.ExitCode);
+            Assert.Equal(2, server.Requests.Count);
+            foreach (var request in server.Requests)
+            {
+                var rawBytes = Assert.IsType<byte[]>(request.RawBodyBytes);
+                Assert.True(ContainsSubsequence(rawBytes, pngBytes), "Expected exact raw bytes on every retry attempt.");
+            }
+        }
+        finally
+        {
+            if (Directory.Exists(tempDir)) Directory.Delete(tempDir, recursive: true);
+        }
+    }
+
+    [Fact]
+    public async Task DocumentFilesCreate_MissingFile_ReturnsErrorWithoutRequest()
+    {
+        using var server = new TestServer(async ctx =>
+        {
+            ctx.Response.StatusCode = 200;
+            await HttpListenerExtensions.RespondJsonAsync(ctx.Response, "{}");
+        });
+
+        var missingPath = Path.Combine(Path.GetTempPath(), $"missing-{Guid.NewGuid():N}.png");
+        var result = await RunCliAsync(
+            server.BaseUri,
+            "documents",
+            "files",
+            "create-files",
+            "doc-3",
+            "--file",
+            missingPath);
+
+        var output = JsonDocument.Parse(result.StdOut);
+        Assert.Equal(0, output.RootElement.GetProperty("statusCode").GetInt32());
+        Assert.Contains(
+            "Upload file not found",
+            output.RootElement.GetProperty("response").GetProperty("error").GetString());
+        Assert.Empty(server.Requests);
+    }
+
+    private static bool ContainsSubsequence(byte[] haystack, byte[] needle)
+    {
+        for (var i = 0; i <= haystack.Length - needle.Length; i++)
+        {
+            var match = true;
+            for (var j = 0; j < needle.Length; j++)
+            {
+                if (haystack[i + j] != needle[j])
+                {
+                    match = false;
+                    break;
+                }
+            }
+
+            if (match) return true;
+        }
+
+        return false;
+    }
+
     private static Task<CliResult> RunCliAsync(Uri baseUri, params string[] args) =>
         RunCliAsyncWithEnv(baseUri, true, null, args);
 
@@ -1242,10 +1386,13 @@ internal sealed class TestServer : IDisposable
     private static async Task<RecordedRequest> CaptureRequestAsync(HttpListenerRequest request)
     {
         string? body = null;
+        byte[]? rawBodyBytes = null;
         if (request.HasEntityBody)
         {
-            using var reader = new StreamReader(request.InputStream, request.ContentEncoding);
-            body = await reader.ReadToEndAsync();
+            using var ms = new MemoryStream();
+            await request.InputStream.CopyToAsync(ms);
+            rawBodyBytes = ms.ToArray();
+            body = (request.ContentEncoding ?? Encoding.UTF8).GetString(rawBodyBytes);
         }
 
         return new RecordedRequest(
@@ -1253,7 +1400,8 @@ internal sealed class TestServer : IDisposable
             request.Url?.AbsolutePath ?? string.Empty,
             request.Url?.Query ?? string.Empty,
             request.Headers,
-            body);
+            body,
+            rawBodyBytes);
     }
 
     private static int GetFreePort()
@@ -1271,7 +1419,8 @@ internal sealed record RecordedRequest(
     string Path,
     string RawQuery,
     System.Collections.Specialized.NameValueCollection Headers,
-    string? Body)
+    string? Body,
+    byte[]? RawBodyBytes = null)
 {
     internal IReadOnlyDictionary<string, string> Query
     {

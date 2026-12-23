@@ -543,6 +543,18 @@ public sealed class GeneratorTests
         return domains;
     }
 
+    [Fact]
+    public void MultipartFileUploads_EmitFilePathOptionAndMultipartBody_WhileContentRemainsText()
+    {
+        var cli = GeneratedSources.Value.Cli;
+
+        Assert.Contains("CommandHelpers.BuildMultipartFilePart(\"file\", settings.File)", cli);
+        Assert.Contains("body = new Awk.Models.MultipartBody(body, multipartFiles);", cli);
+        Assert.DoesNotContain("CommandHelpers.BuildMultipartFilePart(\"content\"", cli);
+        Assert.Contains("[CommandOption(\"--file <PATH>\")]", cli);
+        Assert.Contains("[CommandOption(\"--content <VALUE>\")]", cli);
+    }
+
     private static string ExtractRegisterBody(string cli)
     {
         var start = cli.IndexOf("internal static void Register(IConfigurator config)", StringComparison.Ordinal);
